@@ -32,7 +32,7 @@
     "@electric-sql/pglite": "catalog:",
     "@types/cross-spawn": "^6.0.6",
     "@types/node": "catalog:",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^8.0.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "playwright": "catalog:",
     "rolldown": "catalog:",
