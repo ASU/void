@@ -59,6 +59,7 @@ import {
 } from './cloudflare-upload-bindings.ts';
 import type { ContainerImagePush } from './container-image.ts';
 import { log } from './output.ts';
+import { checkVectorizeIndexes } from './vectorize-indexes.ts';
 
 type BuildOutput = Awaited<ReturnType<typeof readBuildOutput>>;
 type BuildOutputExports = NonNullable<ParsedBuildOutputWorkerConfig['exports']>;
@@ -666,7 +667,6 @@ async function prepareContainerMetadata(
   images: CloudflareContainerImages,
   signal: AbortSignal | undefined,
 ): Promise<Array<CloudflareWorkerContainer>> {
-  const deadline = Date.now() + 15 * 60_000;
   const prepared = new Map<string, string>();
   const result: Array<CloudflareWorkerContainer> = [];
   for (const plan of plans) {
@@ -679,7 +679,10 @@ async function prepareContainerMetadata(
         image = local
           ? await pushLocalContainerImage(api, accountId, reference, images, signal)
           : reference;
-        await prepareContainerImage(api, accountId, image, { deadline });
+        // Each image has its own time: pushing the ones before it can take long.
+        await prepareContainerImage(api, accountId, image, {
+          deadline: Date.now() + 15 * 60_000,
+        });
         prepared.set(reference, image);
       }
       references[name] = image;
@@ -1228,6 +1231,8 @@ export async function uploadCloudflareWorkerVersion(
   const { api, accountId, output, workerName, deploy } = upload;
   const worker = await readCloudflareBuildOutputWorker(output, workerName);
   const { config } = worker;
+  // Refuses before the first write below.
+  const createIndexes = await checkVectorizeIndexes(api, accountId, output.vectorizeIndexes);
   // Void writes this file: one JSON object of secret names to values.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- typed once, at the parse.
   const explicitSecrets: Record<string, string> = upload.secretsFilePath
@@ -1266,6 +1271,7 @@ export async function uploadCloudflareWorkerVersion(
     upload.signal,
   );
   const unreadableAiSearch = await ensureAiSearchNamespaces(api, accountId, worker.bindings);
+  await createIndexes();
   const jwt = await uploadBuildOutputAssets(api, accountId, output, workerName);
   const body = await encodeWorkerVersionBody({
     mainModule: worker.mainModule,

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import {
   bypassPolicy,
+  publicAppManagementApplication,
   reusablePolicyReferences,
   ZeroTrustCloudflareClient,
 } from '../../src/zero-trust/cloudflare.ts';
@@ -287,6 +288,113 @@ describe('ZeroTrustCloudflareClient', () => {
       const { http_only_cookie_attribute: _omitted, ...defaulted } = applications.get(created.id)!;
       applications.set(created.id, defaulted);
       await expect(client.inspectApplication(created, spec)).resolves.toEqual({
+        present: true,
+        drifted: false,
+      });
+    });
+  });
+
+  describe('Managed OAuth', () => {
+    const spec = {
+      name: 'void-installation-protected-project',
+      destinations: ['project.apps.example.com'],
+      policies: reusablePolicyReferences(['policy-1']),
+    };
+    const lastBody = (fetcher: ReturnType<typeof applicationFixture>['fetcher']) =>
+      JSON.parse(
+        String(
+          fetcher.mock.calls
+            .filter(([, init]) => init?.method === 'PUT' || init?.method === 'POST')
+            .at(-1)?.[1]?.body,
+        ),
+      ) as Record<string, unknown>;
+
+    it('turns it on, reports a dashboard change as drift, and turns it off', async () => {
+      const { applications, client, fetcher } = applicationFixture();
+      const created = await client.ensureApplication({ ...spec, managedOAuth: true });
+      expect(lastBody(fetcher).oauth_configuration).toMatchObject({
+        enabled: true,
+        dynamic_client_registration: { allow_any_on_localhost: true },
+      });
+      applications.set(created.id, {
+        ...applications.get(created.id),
+        oauth_configuration: { enabled: false },
+      });
+      await expect(
+        client.inspectApplication(created, { ...spec, managedOAuth: true }),
+      ).resolves.toMatchObject({ drifted: true });
+
+      applications.set(created.id, {
+        ...applications.get(created.id),
+        oauth_configuration: { grant: { session_duration: '24h' } },
+      });
+      await client.ensureApplication({ ...spec, managedOAuth: false }, created);
+      expect(lastBody(fetcher).oauth_configuration).toEqual({ enabled: false });
+      await expect(
+        client.inspectApplication(created, { ...spec, managedOAuth: false }),
+      ).resolves.toMatchObject({ drifted: false });
+    });
+
+    it('leaves the setting alone on applications that do not manage it', async () => {
+      const { applications, client, fetcher } = applicationFixture();
+      const created = await client.ensureApplication(spec);
+      expect(lastBody(fetcher)).not.toHaveProperty('oauth_configuration');
+      applications.set(created.id, {
+        ...applications.get(created.id),
+        oauth_configuration: { enabled: true },
+      });
+      await expect(client.inspectApplication(created, spec)).resolves.toMatchObject({
+        drifted: false,
+      });
+      await client.ensureApplication(spec, created);
+      expect(applications.get(created.id)?.oauth_configuration).toEqual({ enabled: true });
+    });
+  });
+
+  describe('SameSite Access cookie', () => {
+    const spec = {
+      name: 'void-installation-project-zero-trust',
+      destinations: ['*.apps.example.com'],
+      policies: reusablePolicyReferences(['policy-1']),
+    };
+
+    it.each([undefined, 'none', 'strict'])(
+      'creates applications with lax, and reconcile repairs %s once',
+      async (attribute) => {
+        const { applications, client } = applicationFixture();
+        const created = await client.ensureApplication(spec);
+        expect(applications.get(created.id)).toMatchObject({ same_site_cookie_attribute: 'lax' });
+
+        const { same_site_cookie_attribute: _lax, ...older } = applications.get(created.id)!;
+        applications.set(created.id, {
+          ...older,
+          ...(attribute && { same_site_cookie_attribute: attribute }),
+        });
+        await expect(client.inspectApplication(created, spec)).resolves.toEqual({
+          present: true,
+          drifted: true,
+        });
+
+        await client.ensureApplication(spec, { id: created.id, name: created.name });
+        const repaired = structuredClone(applications.get(created.id));
+        expect(repaired).toMatchObject({ same_site_cookie_attribute: 'lax' });
+        await expect(client.inspectApplication(created, spec)).resolves.toEqual({
+          present: true,
+          drifted: false,
+        });
+        await client.ensureApplication(spec, { id: created.id, name: created.name });
+        expect(applications.get(created.id)).toEqual(repaired);
+      },
+    );
+
+    it.each([
+      ['Bypass', { ...spec, policies: bypassPolicy('Void project is public') }],
+      ['Deny', publicAppManagementApplication(spec.name, 'dispatch.example.com/check')],
+    ])('leaves a %s application, which nobody signs in to, as it is', async (_policy, open) => {
+      const { applications, client } = applicationFixture();
+      const created = await client.ensureApplication(open);
+      expect(applications.get(created.id)).not.toHaveProperty('same_site_cookie_attribute');
+      await expect(client.inspectApplication(created, open)).resolves.toEqual({
         present: true,
         drifted: false,
       });

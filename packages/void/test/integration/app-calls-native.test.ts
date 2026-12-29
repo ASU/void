@@ -5,7 +5,7 @@
  * own native deploy would.
  */
 import { once } from 'node:events';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -62,6 +62,29 @@ export const GET = report;
 export const POST = report;
 `;
 
+/**
+ * Copies this package into a dependency as void 1.21.1, for what matters here: its copy looks for the
+ * app call under the key that version uses, whatever this version uses.
+ */
+async function copyOlderVoid(target: string): Promise<void> {
+  await cp(join(packageRoot, 'package.json'), join(target, 'package.json'));
+  await cp(join(packageRoot, 'dist'), join(target, 'dist'), { recursive: true });
+  const key = /void\.appCallScope\.v\d+/;
+  let replaced = 0;
+  for (const name of await readdir(join(target, 'dist'))) {
+    if (!name.endsWith('.mjs')) {
+      continue;
+    }
+    const file = join(target, 'dist', name);
+    const source = await readFile(file, 'utf8');
+    if (key.test(source)) {
+      await writeFile(file, source.replace(key, 'void.appCallScope.v1'));
+      replaced++;
+    }
+  }
+  expect(replaced).toBe(1);
+}
+
 let root: string;
 
 beforeAll(async () => {
@@ -88,7 +111,9 @@ beforeAll(async () => {
       },
     };`,
     // `APP_CALL_USERS` picks `appCallUsers` per test app, so one build covers all three settings.
-    'auth.ts': `import { defineAuth } from 'void/auth';
+    // `ACCESS_FROM` picks whose `cloudflareAccess()` it uses.
+    'auth.ts': `import { cloudflareAccess as helperAccess } from 'helper/access.js';
+import { defineAuth } from 'void/auth';
 import { cloudflareAccess } from 'void/auth/cloudflare-access';
 // A value only the deployed Worker has, which nothing sees when it's built or started.
 const deployed = (env) =>
@@ -110,7 +135,7 @@ export default defineAuth(({ defaults, env }) => ({
     },
   },
   plugins: [
-    cloudflareAccess({
+    (env.ACCESS_FROM === 'helper' ? helperAccess : cloudflareAccess)({
       teamDomain: String(env.ACCESS_TEAM_DOMAIN),
       audience: ${JSON.stringify(AUDIENCE)},
       appCallUsers:
@@ -196,6 +221,18 @@ export const allowApps = ['dashboard'];
 export const GET = defineHandler((c) => c.json({ catchAll: c.req.path }));
 `,
     'routes/docs/[...].ts': report,
+    'routes/computers/[computer].ws.ts': `import { defineRoom } from 'void/ws';
+import { getCaller } from 'void';
+import { getUser } from 'void/auth';
+const anything = { '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value }) } };
+export const allowApps = ['dashboard'];
+export default defineRoom({
+  messages: { client: anything, server: anything },
+  async onMessage(ctx) {
+    await ctx.connection.send({ caller: getCaller(), user: ctx.user, getUser: getUser() });
+  },
+});
+`,
     // Sets a cookie of its own and reports what it would take for its client.
     'routes/api/client.ts': `import { defineHandler } from 'void';
 export const allowApps = ['dashboard'];
@@ -212,6 +249,22 @@ export const GET = defineHandler((c) => {
   response.headers.append('Set-Cookie', 'inbox-own=1; Path=/');
   return response;
 });
+`,
+    // A dependency with its own copy of Void, which `copyOlderVoid()` adds. Its stream sends the owner
+    // it picked instead of connecting.
+    'node_modules/helper/package.json': JSON.stringify({ type: 'module' }),
+    'node_modules/helper/access.js':
+      "export { cloudflareAccess } from 'void/auth/cloudflare-access';\n",
+    'node_modules/helper/live.js': `import { defineLiveStream } from 'void/live';
+export const oldLive = defineLiveStream({
+  id: 'old-live',
+  onConnect: ({ owner }) => Response.json({ owner }),
+});
+`,
+    'routes/api/old-live.ts': `import { oldLive } from 'helper/live.js';
+import { defineHandler } from 'void';
+export const allowApps = ['dashboard'];
+export const GET = defineHandler((c) => oldLive.connect(c, { owner: 'person-1' }));
 `,
     // Calls this Worker's own VoidAppCall entrypoint as the dashboard's Worker would, with a cf
     // of the caller's choosing, which the test harness's caller can't send.
@@ -261,8 +314,9 @@ export const DELETE = GET;
       await writeFile(join(root, name), source);
     }),
   );
-  await mkdir(join(root, 'node_modules'));
+  await mkdir(join(root, 'node_modules'), { recursive: true });
   await symlink(packageRoot, join(root, 'node_modules/void'), 'junction');
+  await copyOlderVoid(join(root, 'node_modules/helper/node_modules/void'));
   await execFileAsync('vp', ['build'], { cwd: root, stdio: 'pipe' });
 }, 120_000);
 
@@ -271,10 +325,10 @@ afterAll(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-async function start(appCallUsers: string): Promise<TestApp> {
+async function start(appCallUsers: string, accessFrom = 'app'): Promise<TestApp> {
   return await createTestApp({
     root,
-    vars: { ACCESS_TEAM_DOMAIN: team, APP_CALL_USERS: appCallUsers },
+    vars: { ACCESS_TEAM_DOMAIN: team, APP_CALL_USERS: appCallUsers, ACCESS_FROM: accessFrom },
   });
 }
 
@@ -566,13 +620,48 @@ describe('the VoidAppCall entrypoint of a built Worker', () => {
     await expectRefused(await app.fetch('/api/retired', { caller: dashboard() }));
   });
 
-  it('refuses a WebSocket upgrade', async () => {
+  it('opens a WebSocket on a route file with allowApps, as the app alone', async () => {
+    const upgrade = { upgrade: 'websocket' };
+    const response = await app.fetch('/computers/mac', {
+      headers: upgrade,
+      caller: dashboard(),
+    });
+    expect(response.status).toBe(101);
+    const socket = response.webSocket!;
+    const answer = new Promise((resolve) => {
+      socket.addEventListener('message', ({ data }) => resolve(JSON.parse(String(data))));
+    });
+    socket.accept();
+    socket.send('1');
+    // `appCallUsers` signs in a person a call is for, and there is none.
+    expect(await answer).toEqual({ caller: { app: 'dashboard' }, user: null, getUser: null });
+    socket.close(1000);
+    await expectRefused(
+      await app.fetch('/computers/mac', { headers: upgrade, caller: dashboard(KNOWN) }),
+    );
+    await expectRefused(
+      await app.fetch('/computers/mac', { headers: upgrade, caller: { app: 'feeds' } }),
+    );
+    expect((await app.fetch('/computers/mac', { headers: upgrade })).status).toBe(403);
+  });
+
+  it('refuses a WebSocket on an HTTP route, whatever its allowApps', async () => {
     await expectRefused(
       await app.fetch('/api/notifications', {
         headers: { upgrade: 'websocket', connection: 'Upgrade' },
         caller: dashboard(KNOWN),
       }),
     );
+  });
+
+  it("gives a dependency's older void/live the calling app as the owner", async () => {
+    const connect = (init?: Parameters<TestApp['fetch']>[1]) =>
+      app.fetch(`/api/old-live?connectionId=${crypto.randomUUID()}`, init);
+    expect(await (await connect()).json()).toEqual({ owner: 'person-1' });
+    expect(await (await connect({ caller: dashboard() })).json()).toEqual({
+      owner: 'app:dashboard',
+    });
+    expect((await connect({ caller: dashboard(KNOWN) })).status).toBe(403);
   });
 
   it('refuses a call past the depth limit and takes one at it', async () => {
@@ -677,6 +766,13 @@ describe('appCallUsers on a built Worker', () => {
       user: null,
     });
     expect(await usersWithEmail(app, STRANGER)).toEqual([]);
+  });
+
+  it("signs in the user of an app call with a dependency's older cloudflareAccess()", async () => {
+    await using app = await start('existing', 'helper');
+    await insertUser(app, KNOWN, true);
+    const known = await app.fetch('/api/notifications', { caller: dashboard(KNOWN) });
+    expect((await reportFrom(known, app)).user).toBe(KNOWN);
   });
 
   it("'create' creates a user for a new person and sets no cookie", async () => {

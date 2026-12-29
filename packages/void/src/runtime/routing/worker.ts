@@ -45,7 +45,7 @@ const ASSET_CONTENT_TYPES: AssetContentTypes = {
   '.jpeg': 'image/jpeg',
   '.jpg': 'image/jpeg',
   '.js': 'text/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
+  '.json': 'application/json',
   '.mjs': 'text/javascript; charset=utf-8',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
@@ -244,14 +244,10 @@ export function createAssetFallback(
 }
 
 /** Hide platform capabilities without copying bindings or changing application bindings. */
-export function filterInternalBindings<E extends Record<string, unknown>>(
+function filterInternalBindings<E extends RuntimeEnvironment>(
   env: E,
-  prefixes: Array<string>,
-  exactNames: Array<string> = [],
+  hidden: (key: string | symbol) => boolean,
 ): E {
-  const hidden = (key: string | symbol): boolean =>
-    typeof key === 'string' &&
-    (prefixes.some((prefix) => key.startsWith(prefix)) || exactNames.includes(key));
   return new Proxy(env, {
     get: (target, prop, receiver) =>
       // oxlint-disable-next-line quality/no-reflect-get -- Forward the receiver for user binding getters.
@@ -261,6 +257,29 @@ export function filterInternalBindings<E extends Record<string, unknown>>(
     getOwnPropertyDescriptor: (target, prop) =>
       hidden(prop) ? undefined : Reflect.getOwnPropertyDescriptor(target, prop),
   });
+}
+
+/**
+ * The filter a Worker's entry gives the app its env through. The same env always gives the same
+ * filtered env, so what is kept for that object, such as the Better Auth instances, lasts from
+ * one request to the next.
+ */
+export function createBindingFilter(
+  prefixes: Array<string>,
+  exactNames: Array<string> = [],
+): (env: RuntimeEnvironment) => RuntimeEnvironment {
+  const hidden = (key: string | symbol): boolean =>
+    typeof key === 'string' &&
+    (prefixes.some((prefix) => key.startsWith(prefix)) || exactNames.includes(key));
+  const filteredEnvs = new WeakMap<RuntimeEnvironment, RuntimeEnvironment>();
+  return (env) => {
+    let filtered = filteredEnvs.get(env);
+    if (!filtered) {
+      filtered = filterInternalBindings(env, hidden);
+      filteredEnvs.set(env, filtered);
+    }
+    return filtered;
+  };
 }
 
 export type WorkerFetchOptions = {
@@ -369,14 +388,21 @@ export function createWorkerFetch(
         env,
         async () => {
           recordRuntimeCredentials(credentials);
-          if (appCall) {
-            options.appCalls?.record(appCall);
-          }
           const userEnv = options.filterBindings(env);
-          const render = async (req: Request): Promise<Response> =>
-            options.assets(req, env, await options.app.fetch(req, userEnv, ctx), (page) =>
-              options.app.fetch(page, userEnv, ctx),
+          const render = async (req: Request): Promise<Response> => {
+            if (appCall) {
+              options.appCalls?.record(appCall);
+            }
+            const response = await options.assets(
+              req,
+              env,
+              await options.app.fetch(req, userEnv, ctx),
+              (page) => options.app.fetch(page, userEnv, ctx),
             );
+            return (
+              (appCall && options.appCalls?.keep(appCall, response, !!options.devAuth)) ?? response
+            );
+          };
           // An app call reaches only the routed app, whose route gate decides (record 0105).
           if (appCall?.incoming) {
             return render(request);
@@ -438,7 +464,7 @@ export function createWorkerFetch(
   // scope through `isPrerender()`, because user-facing `c.env` hides it.
   return async (request, env, ctx) => {
     // Before the boundary deletes the headers that say so (record 0105).
-    const entered = options.appCalls?.enter(request, env, options.devAppCall);
+    const entered = options.appCalls?.enter(request, env, options.devAppCall, !!options.devAuth);
     if (entered instanceof Response) {
       return entered;
     }
@@ -452,6 +478,6 @@ export function createWorkerFetch(
       ? withPrerender(() => handle(entry, appCall, env, ctx, true))
       : handle(entry, appCall, env, ctx, false));
     const stripped = stripUntrustedVoidResponseHeaders(response, env);
-    return options.appCalls?.answer(appCall, stripped) ?? stripped;
+    return options.appCalls?.answer(appCall, stripped, request) ?? stripped;
   };
 }

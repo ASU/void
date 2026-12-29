@@ -235,6 +235,7 @@ describe('project route membership capabilities', () => {
       for (const [method, suffix] of [
         ['GET', '/tokens'],
         ['POST', '/tokens'],
+        ['POST', '/tokens/secrets'],
         ['POST', '/tokens/existing-credential/renew'],
         ['DELETE', '/tokens/existing-credential'],
       ]) {
@@ -246,7 +247,7 @@ describe('project route membership capabilities', () => {
         expect(await response.json()).toEqual({
           error: 'forbidden',
           message:
-            'Only the project owner can manage deploy tokens. Ask the owner to create or manage a token.',
+            'Only the project owner can manage project tokens. Ask the owner to create or manage a token.',
         });
         expect(await projectState()).toEqual(before);
       }
@@ -350,6 +351,7 @@ describe('project route membership capabilities', () => {
         project_id: project.id,
         desired_protected: true,
         effective_protected: true,
+        managed_oauth: false,
         state: 'protected',
         last_error: null,
         updated_at: expect.any(String),
